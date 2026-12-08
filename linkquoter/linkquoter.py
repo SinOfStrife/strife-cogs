@@ -48,7 +48,7 @@ class QuoteDeleteView(discord.ui.View):
         if self.invoker_id is not None and interaction.user.id == self.invoker_id:
             return True
 
-        channel = interaction.channel or getattr(interaction.user, "channel", None)
+        channel = interaction.channel
         is_mod = False
         if channel and hasattr(channel, "permissions_for") and isinstance(interaction.user, discord.Member):
             is_mod = channel.permissions_for(interaction.user).manage_messages
@@ -67,11 +67,33 @@ class QuoteDeleteView(discord.ui.View):
 
     @discord.ui.button(emoji="🗑️", style=discord.ButtonStyle.secondary, custom_id="strifecogs:linkquoter:delete")
     async def delete_button(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
-        await interaction.response.defer()
         target_msg = self.message or interaction.message
-        if target_msg:
+        await interaction.response.defer()
+        if not target_msg:
+            return
+        try:
+            await target_msg.delete()
+            self.message = None
+            if self.invoker_id is not None:
+                self.stop()
+        except discord.NotFound:
+            self.message = None
+            if self.invoker_id is not None:
+                self.stop()
+        except discord.Forbidden:
             try:
-                await target_msg.delete()
+                await interaction.followup.send(
+                    "❌ I no longer have permission to delete this quote.",
+                    ephemeral=True,
+                )
+            except discord.HTTPException:
+                pass
+        except discord.HTTPException:
+            try:
+                await interaction.followup.send(
+                    "❌ Failed to delete this quote due to a Discord error.",
+                    ephemeral=True,
+                )
             except discord.HTTPException:
                 pass
 
@@ -80,7 +102,7 @@ class LinkQuoter(commands.Cog):
     """Quotes Discord message links with rich previews, thread support, and flexible cross-server security."""
 
     __author__ = ["SinOfStrife"]
-    __version__ = "3.1.9"
+    __version__ = "3.1.10"
     __red_end_user_data_statement__ = "This cog does not persistently store personal data about users."
 
     def __init__(self, bot: Red):
@@ -175,8 +197,8 @@ class LinkQuoter(commands.Cog):
             and callable(getattr(channel, "fetch_message", None))
         )
 
-    def _is_source_channel_ignored(self, guild_id: int, target_channel: Any) -> bool:
-        source_cache = self._get_cache(guild_id)
+    def _is_source_channel_ignored(self, guild: discord.Guild, target_channel: Any) -> bool:
+        source_cache = self._get_cache(guild.id)
         ignored_channels = source_cache.get("ignored_channels", set())
         if not ignored_channels:
             return False
@@ -189,6 +211,8 @@ class LinkQuoter(commands.Cog):
         if category_id is not None and category_id in ignored_channels:
             return True
         parent = getattr(target_channel, "parent", None)
+        if parent is None and parent_id is not None:
+            parent = guild.get_channel(parent_id)
         parent_category_id = getattr(parent, "category_id", None) if parent is not None else None
         if parent_category_id is not None and parent_category_id in ignored_channels:
             return True
@@ -200,7 +224,11 @@ class LinkQuoter(commands.Cog):
             embed = discord.Embed(title=f"🛑 {title}", description=description, color=discord.Color.red())
             await ctx.send(embed=embed, delete_after=12)
         else:
-            await ctx.send(f"**🛑 {title}**\n{description}", delete_after=12)
+            await ctx.send(
+                f"**🛑 {title}**\n{description}",
+                delete_after=12,
+                allowed_mentions=discord.AllowedMentions.none(),
+            )
 
     async def _fetch_and_validate(
         self,
@@ -254,7 +282,7 @@ class LinkQuoter(commands.Cog):
                 return None, "Category channels cannot contain messages to quote."
             return None, "That channel type does not support quoting messages."
 
-        if is_cross_guild and self._is_source_channel_ignored(target_guild.id, target_channel):
+        if is_cross_guild and self._is_source_channel_ignored(target_guild, target_channel):
             return None, "That channel or thread is ignored by the source server for cross-server quoting."
 
         if _is_nsfw(target_channel) and not _is_nsfw(dest_channel):
@@ -264,9 +292,20 @@ class LinkQuoter(commands.Cog):
         if not (bot_perms.read_messages and bot_perms.read_message_history):
             return None, "I do not have permission to read messages in that channel."
 
-        if not is_cross_guild:
-            author_member = requester
-            author_perms = target_channel.permissions_for(author_member)
+        if is_cross_guild:
+            source_member = target_guild.get_member(requester.id)
+            if source_member is None and asyncio.iscoroutinefunction(getattr(target_guild, "fetch_member", None)):
+                try:
+                    source_member = await target_guild.fetch_member(requester.id)
+                except (discord.NotFound, discord.Forbidden, discord.HTTPException):
+                    source_member = None
+            if source_member is None:
+                return None, "You must be a member of the source server to quote messages from it."
+            source_perms = target_channel.permissions_for(source_member)
+            if not (source_perms.read_messages and source_perms.read_message_history):
+                return None, "You do not have permission to view the channel that message was sent in."
+        else:
+            author_perms = target_channel.permissions_for(requester)
             if not (author_perms.read_messages and author_perms.read_message_history):
                 return None, "You do not have permission to view the channel that message was sent in."
 
@@ -321,40 +360,67 @@ class LinkQuoter(commands.Cog):
         if body_text:
             description_parts.append(f">>> {_clip(body_text, 3500)}")
 
+        all_attachments = list(message.attachments or [])
+        all_stickers = list(message.stickers or [])
+        all_embeds = list(message.embeds or [])
+
+        seen_att_ids = {att.id for att in all_attachments if hasattr(att, "id")}
+        seen_sticker_ids = {stk.id for stk in all_stickers if hasattr(stk, "id")}
+        for snapshot in getattr(message, "message_snapshots", ()) or ():
+            snap_content = getattr(snapshot, "content", None)
+            if snap_content and snap_content.strip():
+                snap_text = snap_content.strip()
+                if not body_text or snap_text != body_text.strip():
+                    description_parts.append(f"↪️ *Forwarded:*\n>>> {_clip(snap_text, 2500)}")
+            for att in getattr(snapshot, "attachments", ()) or ():
+                att_id = getattr(att, "id", None)
+                if att_id is None or att_id not in seen_att_ids:
+                    if att_id is not None:
+                        seen_att_ids.add(att_id)
+                    all_attachments.append(att)
+            for stk in getattr(snapshot, "stickers", ()) or ():
+                stk_id = getattr(stk, "id", None)
+                if stk_id is None or stk_id not in seen_sticker_ids:
+                    if stk_id is not None:
+                        seen_sticker_ids.add(stk_id)
+                    all_stickers.append(stk)
+            for emb in getattr(snapshot, "embeds", ()) or ():
+                all_embeds.append(emb)
+
         embed.description = _clip("\n\n".join(description_parts), 4096) if description_parts else "*[Click link below to view contents]*"
 
         image_url = None
-        if message.attachments:
-            for att in message.attachments:
+        if all_attachments:
+            for att in all_attachments:
                 if att.filename.lower().endswith(("png", "jpg", "jpeg", "gif", "webp")) and not att.is_spoiler():
                     image_url = att.proxy_url or att.url
                     break
 
             shown_links = []
             curr_len = 0
-            for a in message.attachments:
+            for a in all_attachments:
                 tag = f"|| [{a.filename}]({a.url}) ||" if a.is_spoiler() else f"[{a.filename}]({a.url})"
                 if curr_len + len(tag) + 2 > 950:
                     break
                 shown_links.append(tag)
                 curr_len += len(tag) + 2
 
-            rem = len(message.attachments) - len(shown_links)
+            rem = len(all_attachments) - len(shown_links)
             if shown_links:
                 val_text = ", ".join(shown_links) + (f" ... and {rem} more" if rem > 0 else "")
             else:
-                val_text = f"{len(message.attachments)} attachment(s) (links too long to display)"
-            embed.add_field(name="Attachments", value=val_text, inline=False)
+                val_text = f"{len(all_attachments)} attachment(s) (links too long to display)"
+            embed.add_field(name="Attachments", value=_clip(val_text, 1024), inline=False)
 
-        if not image_url and message.stickers:
-            for sticker in message.stickers:
+        if not image_url and all_stickers:
+            for sticker in all_stickers:
                 if sticker.url:
                     image_url = sticker.url
-                    embed.add_field(name="Sticker", value=f"[{sticker.name}]({sticker.url})", inline=False)
+                    embed.add_field(name="Sticker", value=_clip(f"[{sticker.name}]({sticker.url})", 1024), inline=False)
                     break
 
-        if not image_url and message.embeds:
-            for e in message.embeds:
+        if not image_url and all_embeds:
+            for e in all_embeds:
                 if e.image and e.image.url:
                     image_url = e.image.url
                     break
@@ -393,6 +459,8 @@ class LinkQuoter(commands.Cog):
         parent_id = getattr(message.channel, "parent_id", None)
         category_id = getattr(message.channel, "category_id", None)
         parent_obj = getattr(message.channel, "parent", None)
+        if parent_obj is None and parent_id is not None:
+            parent_obj = message.guild.get_channel(parent_id)
         parent_category_id = getattr(parent_obj, "category_id", None) if parent_obj is not None else None
         if (
             message.channel.id in ignored_channels
@@ -556,8 +624,8 @@ class LinkQuoter(commands.Cog):
         if mode == "public":
             await ctx.send(
                 "⚠️ **Cross-server mode set to PUBLIC.**\n"
-                "Any other public server can now quote messages from this guild. "
-                "Ensure private channels are hidden from the bot or ignored using `[p]linkquoteset ignorechannel`."
+                "Any other public server can now quote messages from this guild (for members who have permission to view those source channels). "
+                "Use `[p]linkquoteset ignorechannel` to block specific channels or categories from cross-server quoting."
             )
         else:
             await ctx.send(f"Cross-server quoting mode has been set to **{mode}**.")
@@ -573,16 +641,16 @@ class LinkQuoter(commands.Cog):
         allowed: Set[int] = guild_cache.setdefault("cross_guild_whitelist", set())
 
         if server_id in allowed:
-            allowed.discard(server_id)
             async with self.config.guild(ctx.guild).cross_guild_whitelist() as w:
                 if server_id in w:
                     w.remove(server_id)
+            allowed.discard(server_id)
             await ctx.send(f"Removed server ID `{server_id}` from whitelist.")
         else:
-            allowed.add(server_id)
             async with self.config.guild(ctx.guild).cross_guild_whitelist() as w:
                 if server_id not in w:
                     w.append(server_id)
+            allowed.add(server_id)
             await ctx.send(f"Added server ID `{server_id}` to whitelist.")
 
     @linkquoteset.command(name="ignorechannel")
@@ -594,18 +662,18 @@ class LinkQuoter(commands.Cog):
         ignored = guild_cache.setdefault("ignored_channels", set())
 
         if channel.id in ignored:
-            ignored.discard(channel.id)
             async with self.config.guild(ctx.guild).ignored_channels() as chs:
                 if channel.id in chs:
                     chs.remove(channel.id)
+            ignored.discard(channel.id)
             await ctx.send(
                 f"Removed {channel.mention} from ignored channels (destination auto-quoting and cross-server source quoting allowed)."
             )
         else:
-            ignored.add(channel.id)
             async with self.config.guild(ctx.guild).ignored_channels() as chs:
                 if channel.id not in chs:
                     chs.append(channel.id)
+            ignored.add(channel.id)
             await ctx.send(
                 f"Ignored {channel.mention} (and threads beneath it): links posted here won't auto-quote, "
                 "and other servers cannot cross-server quote messages from here."
@@ -618,16 +686,16 @@ class LinkQuoter(commands.Cog):
         ignored = guild_cache.setdefault("ignored_roles", set())
 
         if role.id in ignored:
-            ignored.discard(role.id)
             async with self.config.guild(ctx.guild).ignored_roles() as rls:
                 if role.id in rls:
                     rls.remove(role.id)
+            ignored.discard(role.id)
             await ctx.send(f"Auto-quoting will now process links from roles named **{role.name}**.")
         else:
-            ignored.add(role.id)
             async with self.config.guild(ctx.guild).ignored_roles() as rls:
                 if role.id not in rls:
                     rls.append(role.id)
+            ignored.add(role.id)
             await ctx.send(f"Auto-quoting will now ignore links from roles named **{role.name}**.")
 
     @linkquoteset.command(name="allowrole")
@@ -637,16 +705,16 @@ class LinkQuoter(commands.Cog):
         allowed = guild_cache.setdefault("allowed_roles", set())
 
         if role.id in allowed:
-            allowed.discard(role.id)
             async with self.config.guild(ctx.guild).allowed_roles() as rls:
                 if role.id in rls:
                     rls.remove(role.id)
+            allowed.discard(role.id)
             await ctx.send(f"Removed **{role.name}** from the allowed roles list.")
         else:
-            allowed.add(role.id)
             async with self.config.guild(ctx.guild).allowed_roles() as rls:
                 if role.id not in rls:
                     rls.append(role.id)
+            allowed.add(role.id)
             await ctx.send(
                 f"Added **{role.name}** to the allowed roles list.\n"
                 f"*(Only members with allowed roles can quote links when this list is not empty).*"
