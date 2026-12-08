@@ -50,10 +50,10 @@ class QuoteDeleteView(discord.ui.View):
 
         channel = interaction.channel or getattr(interaction.user, "channel", None)
         is_mod = False
-        if channel and hasattr(channel, "permissions_for"):
+        if channel and hasattr(channel, "permissions_for") and isinstance(interaction.user, discord.Member):
             is_mod = channel.permissions_for(interaction.user).manage_messages
-        else:
-            is_mod = getattr(interaction.user.guild_permissions, "manage_messages", False)
+        elif isinstance(interaction.user, discord.Member):
+            is_mod = interaction.user.guild_permissions.manage_messages
 
         is_owner = await interaction.client.is_owner(interaction.user)
 
@@ -80,7 +80,7 @@ class LinkQuoter(commands.Cog):
     """Quotes Discord message links with rich previews, thread support, and flexible cross-server security."""
 
     __author__ = ["SinOfStrife"]
-    __version__ = "3.1.8"
+    __version__ = "3.1.9"
     __red_end_user_data_statement__ = "This cog does not persistently store personal data about users."
 
     def __init__(self, bot: Red):
@@ -100,7 +100,7 @@ class LinkQuoter(commands.Cog):
 
         self._cache: Dict[int, Dict[str, Any]] = {}
         self._cooldown = commands.CooldownMapping.from_cooldown(3, 10, commands.BucketType.channel)
-        self.persistent_view_added = False
+        self._persistent_view: Optional[QuoteDeleteView] = None
 
     def _get_cache(self, guild_id: int) -> Dict[str, Any]:
         return self._cache.setdefault(guild_id, {
@@ -115,11 +115,18 @@ class LinkQuoter(commands.Cog):
 
     async def cog_load(self) -> None:
         await self._build_cache()
-        if not self.persistent_view_added:
-            self.bot.add_view(QuoteDeleteView())
-            self.persistent_view_added = True
+        if self._persistent_view is None:
+            self._persistent_view = QuoteDeleteView()
+            self.bot.add_view(self._persistent_view)
+
+    def cog_unload(self) -> None:
+        if self._persistent_view is not None:
+            self._persistent_view.stop()
+            self._persistent_view = None
+        self._cache.clear()
 
     async def _build_cache(self) -> None:
+        self._cache.clear()
         guilds_data = await self.config.all_guilds()
         for guild_id, data in guilds_data.items():
             self._cache[guild_id] = {
@@ -142,6 +149,50 @@ class LinkQuoter(commands.Cog):
         user_id: int,
     ) -> None:
         return
+
+    @staticmethod
+    def _is_supported_message_channel(channel: Any) -> bool:
+        if isinstance(channel, discord.CategoryChannel):
+            return False
+        for unsupported_attr in ("DMChannel", "GroupChannel", "ForumChannel", "MediaChannel"):
+            unsupported_cls = getattr(discord, unsupported_attr, None)
+            if unsupported_cls is not None and isinstance(channel, unsupported_cls):
+                return False
+
+        allowed_types: Tuple[type, ...] = (discord.TextChannel, discord.Thread)
+        for optional_attr in ("VoiceChannel", "StageChannel"):
+            optional_cls = getattr(discord, optional_attr, None)
+            if (
+                optional_cls is not None
+                and issubclass(optional_cls, discord.abc.Messageable)
+                and hasattr(optional_cls, "fetch_message")
+            ):
+                allowed_types = allowed_types + (optional_cls,)
+
+        return (
+            isinstance(channel, allowed_types)
+            and isinstance(channel, discord.abc.Messageable)
+            and callable(getattr(channel, "fetch_message", None))
+        )
+
+    def _is_source_channel_ignored(self, guild_id: int, target_channel: Any) -> bool:
+        source_cache = self._get_cache(guild_id)
+        ignored_channels = source_cache.get("ignored_channels", set())
+        if not ignored_channels:
+            return False
+        if target_channel.id in ignored_channels:
+            return True
+        parent_id = getattr(target_channel, "parent_id", None)
+        if parent_id is not None and parent_id in ignored_channels:
+            return True
+        category_id = getattr(target_channel, "category_id", None)
+        if category_id is not None and category_id in ignored_channels:
+            return True
+        parent = getattr(target_channel, "parent", None)
+        parent_category_id = getattr(parent, "category_id", None) if parent is not None else None
+        if parent_category_id is not None and parent_category_id in ignored_channels:
+            return True
+        return False
 
     async def _send_error(self, ctx: commands.Context, title: str, description: str) -> None:
         can_embed = ctx.channel.permissions_for(ctx.me).embed_links
@@ -169,7 +220,8 @@ class LinkQuoter(commands.Cog):
         if not target_guild:
             return None, "That message link belongs to a server I am not in."
 
-        if target_guild.id != dest_channel.guild.id:
+        is_cross_guild = target_guild.id != dest_channel.guild.id
+        if is_cross_guild:
             dest_cache = self._get_cache(dest_channel.guild.id)
             source_cache = self._get_cache(target_guild.id)
 
@@ -182,7 +234,7 @@ class LinkQuoter(commands.Cog):
             if dest_mode == "whitelist":
                 if target_guild.id not in dest_cache.get("cross_guild_whitelist", set()):
                     return None, "This server has not whitelisted the source server."
-            
+
             if source_mode == "whitelist":
                 if dest_channel.guild.id not in source_cache.get("cross_guild_whitelist", set()):
                     return None, "The source server requires explicit whitelist approval to quote its messages."
@@ -197,6 +249,14 @@ class LinkQuoter(commands.Cog):
         if getattr(target_channel, "guild", None) is None or target_channel.guild.id != target_guild.id:
             return None, "The channel in that link does not belong to the specified server."
 
+        if not self._is_supported_message_channel(target_channel):
+            if isinstance(target_channel, discord.CategoryChannel):
+                return None, "Category channels cannot contain messages to quote."
+            return None, "That channel type does not support quoting messages."
+
+        if is_cross_guild and self._is_source_channel_ignored(target_guild.id, target_channel):
+            return None, "That channel or thread is ignored by the source server for cross-server quoting."
+
         if _is_nsfw(target_channel) and not _is_nsfw(dest_channel):
             return None, "Messages from NSFW channels cannot be quoted in non-NSFW channels."
 
@@ -204,7 +264,7 @@ class LinkQuoter(commands.Cog):
         if not (bot_perms.read_messages and bot_perms.read_message_history):
             return None, "I do not have permission to read messages in that channel."
 
-        if target_guild.id == dest_channel.guild.id:
+        if not is_cross_guild:
             author_member = requester
             author_perms = target_channel.permissions_for(author_member)
             if not (author_perms.read_messages and author_perms.read_message_history):
@@ -261,7 +321,7 @@ class LinkQuoter(commands.Cog):
         if body_text:
             description_parts.append(f">>> {_clip(body_text, 3500)}")
 
-        embed.description = "\n\n".join(description_parts) if description_parts else "*[Click link below to view contents]*"
+        embed.description = _clip("\n\n".join(description_parts), 4096) if description_parts else "*[Click link below to view contents]*"
 
         image_url = None
         if message.attachments:
@@ -280,7 +340,10 @@ class LinkQuoter(commands.Cog):
                 curr_len += len(tag) + 2
 
             rem = len(message.attachments) - len(shown_links)
-            val_text = ", ".join(shown_links) + (f" ... and {rem} more" if rem > 0 else "")
+            if shown_links:
+                val_text = ", ".join(shown_links) + (f" ... and {rem} more" if rem > 0 else "")
+            else:
+                val_text = f"{len(message.attachments)} attachment(s) (links too long to display)"
             embed.add_field(name="Attachments", value=val_text, inline=False)
 
         if not image_url and message.stickers:
@@ -314,6 +377,10 @@ class LinkQuoter(commands.Cog):
         if not message.guild or message.author.bot or message.webhook_id:
             return
 
+        cog_disabled = getattr(self.bot, "cog_disabled_in_guild", None)
+        if asyncio.iscoroutinefunction(cog_disabled) and await cog_disabled(self, message.guild):
+            return
+
         guild_cache = self._get_cache(message.guild.id)
         if not guild_cache.get("enabled", False):
             return
@@ -322,8 +389,17 @@ class LinkQuoter(commands.Cog):
         if allowed_roles and not any(role.id in allowed_roles for role in getattr(message.author, "roles", [])):
             return
 
-        channel_id_to_check = getattr(message.channel, "parent_id", message.channel.id) or message.channel.id
-        if channel_id_to_check in guild_cache.get("ignored_channels", set()) or message.channel.id in guild_cache.get("ignored_channels", set()):
+        ignored_channels = guild_cache.get("ignored_channels", set())
+        parent_id = getattr(message.channel, "parent_id", None)
+        category_id = getattr(message.channel, "category_id", None)
+        parent_obj = getattr(message.channel, "parent", None)
+        parent_category_id = getattr(parent_obj, "category_id", None) if parent_obj is not None else None
+        if (
+            message.channel.id in ignored_channels
+            or (parent_id is not None and parent_id in ignored_channels)
+            or (category_id is not None and category_id in ignored_channels)
+            or (parent_category_id is not None and parent_category_id in ignored_channels)
+        ):
             return
 
         if any(role.id in guild_cache.get("ignored_roles", set()) for role in getattr(message.author, "roles", [])):
@@ -347,6 +423,10 @@ class LinkQuoter(commands.Cog):
         if not target_match:
             return
 
+        bucket = self._cooldown.get_bucket(message)
+        if bucket and bucket.update_rate_limit():
+            return
+
         guild_id_str = target_match.group("guild_id")
         channel_id = int(target_match.group("channel_id"))
         message_id = int(target_match.group("message_id"))
@@ -355,10 +435,6 @@ class LinkQuoter(commands.Cog):
             message.author, message.channel, guild_id_str, channel_id, message_id, is_manual=False
         )
         if not target_message:
-            return
-
-        bucket = self._cooldown.get_bucket(message)
-        if bucket and bucket.update_rate_limit():
             return
 
         raw_commentary = (message.content[:target_match.start()] + message.content[target_match.end():]).strip()
@@ -476,7 +552,7 @@ class LinkQuoter(commands.Cog):
         guild_cache = self._get_cache(ctx.guild.id)
         await self.config.guild(ctx.guild).cross_guild_mode.set(mode)
         guild_cache["cross_guild_mode"] = mode
-        
+
         if mode == "public":
             await ctx.send(
                 "⚠️ **Cross-server mode set to PUBLIC.**\n"
@@ -513,7 +589,7 @@ class LinkQuoter(commands.Cog):
     async def linkquoteset_ignorechannel(
         self, ctx: commands.Context, channel: Union[discord.abc.GuildChannel, discord.Thread]
     ) -> None:
-        """Ignore or un-ignore a channel/thread from automatic link quoting."""
+        """Ignore or un-ignore a channel/thread from auto-quoting and cross-server source quoting."""
         guild_cache = self._get_cache(ctx.guild.id)
         ignored = guild_cache.setdefault("ignored_channels", set())
 
@@ -522,13 +598,18 @@ class LinkQuoter(commands.Cog):
             async with self.config.guild(ctx.guild).ignored_channels() as chs:
                 if channel.id in chs:
                     chs.remove(channel.id)
-            await ctx.send(f"Auto-quoting will now process links in {channel.mention}.")
+            await ctx.send(
+                f"Removed {channel.mention} from ignored channels (destination auto-quoting and cross-server source quoting allowed)."
+            )
         else:
             ignored.add(channel.id)
             async with self.config.guild(ctx.guild).ignored_channels() as chs:
                 if channel.id not in chs:
                     chs.append(channel.id)
-            await ctx.send(f"Auto-quoting will now ignore links in {channel.mention} (and any threads inside it).")
+            await ctx.send(
+                f"Ignored {channel.mention} (and threads beneath it): links posted here won't auto-quote, "
+                "and other servers cannot cross-server quote messages from here."
+            )
 
     @linkquoteset.command(name="ignorerole")
     async def linkquoteset_ignorerole(self, ctx: commands.Context, role: discord.Role) -> None:
@@ -610,4 +691,4 @@ class LinkQuoter(commands.Cog):
                 f"• Ignored Channels: {_clip(ch_text, 250)}\n"
                 f"• Ignored Roles: {_clip(ignored_role_text, 250)}"
             )
-            await ctx.send(_clip(msg, 1900))
+            await ctx.send(_clip(msg, 1900), allowed_mentions=discord.AllowedMentions.none())
