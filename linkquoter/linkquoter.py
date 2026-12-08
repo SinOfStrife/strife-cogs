@@ -102,7 +102,7 @@ class LinkQuoter(commands.Cog):
     """Quotes Discord message links with rich previews, thread support, and flexible cross-server security."""
 
     __author__ = ["SinOfStrife"]
-    __version__ = "3.1.11"
+    __version__ = "3.1.12"
     __red_end_user_data_statement__ = "This cog does not persistently store personal data about users."
 
     def __init__(self, bot: Red):
@@ -171,6 +171,15 @@ class LinkQuoter(commands.Cog):
         user_id: int,
     ) -> None:
         return
+
+    @staticmethod
+    def _can_bot_send(
+        channel: Union[discord.abc.GuildChannel, discord.Thread], me: discord.Member
+    ) -> bool:
+        perms = channel.permissions_for(me)
+        if isinstance(channel, discord.Thread):
+            return bool(getattr(perms, "send_messages_in_threads", perms.send_messages))
+        return bool(perms.send_messages)
 
     @staticmethod
     def _is_supported_message_channel(channel: Any) -> bool:
@@ -364,12 +373,15 @@ class LinkQuoter(commands.Cog):
         all_stickers = list(message.stickers or [])
         all_embeds = list(message.embeds or [])
 
+        snapshots = getattr(message, "message_snapshots", ()) or ()
         seen_att_ids = {att.id for att in all_attachments if hasattr(att, "id")}
         seen_sticker_ids = {stk.id for stk in all_stickers if hasattr(stk, "id")}
-        for snapshot in getattr(message, "message_snapshots", ()) or ():
+        has_snapshot_text = False
+        for snapshot in snapshots:
             snap_content = getattr(snapshot, "content", None)
             if snap_content and snap_content.strip():
                 snap_text = snap_content.strip()
+                has_snapshot_text = True
                 if not body_text or snap_text != body_text.strip():
                     description_parts.append(f"↪️ *Forwarded:*\n>>> {_clip(snap_text, 2500)}")
             for att in getattr(snapshot, "attachments", ()) or ():
@@ -386,6 +398,21 @@ class LinkQuoter(commands.Cog):
                     all_stickers.append(stk)
             for emb in getattr(snapshot, "embeds", ()) or ():
                 all_embeds.append(emb)
+
+        if not body_text and not has_snapshot_text and all_embeds:
+            for emb in all_embeds[:2]:
+                emb_parts = []
+                if getattr(emb, "title", None):
+                    emb_parts.append(f"**{emb.title}**")
+                emb_desc = getattr(emb, "description", None)
+                if emb_desc and emb_desc.strip():
+                    emb_parts.append(_clip(emb_desc.strip(), 1500))
+                if not emb_parts and getattr(emb, "fields", None):
+                    for f in list(emb.fields)[:5]:
+                        if getattr(f, "name", None) or getattr(f, "value", None):
+                            emb_parts.append(f"**{f.name}:** {_clip(str(f.value), 200)}")
+                if emb_parts:
+                    description_parts.append("\n".join(emb_parts))
 
         image_url = None
         if all_attachments:
@@ -490,7 +517,7 @@ class LinkQuoter(commands.Cog):
             return
 
         dest_perms = message.channel.permissions_for(message.guild.me)
-        if not (dest_perms.send_messages and dest_perms.embed_links):
+        if not (self._can_bot_send(message.channel, message.guild.me) and dest_perms.embed_links):
             return
 
         target_match = None
@@ -544,7 +571,7 @@ class LinkQuoter(commands.Cog):
 
     @commands.guild_only()
     @commands.cooldown(3, 10, commands.BucketType.channel)
-    @commands.bot_has_permissions(send_messages=True, embed_links=True)
+    @commands.bot_has_permissions(embed_links=True)
     @commands.command(name="linkquote", aliases=["lq", "quote"])
     async def linkquote(self, ctx: commands.Context, *, link_and_commentary: Optional[str] = None) -> None:
         """Quote a Discord message link or replied message.
@@ -559,6 +586,14 @@ class LinkQuoter(commands.Cog):
         • `[p]linkquote https://discord.com/channels/... check this out!`
         • Reply to any message with: `[p]linkquote`
         """
+        if not self._can_bot_send(ctx.channel, ctx.me):
+            perm_label = "Send Messages in Threads" if isinstance(ctx.channel, discord.Thread) else "Send Messages"
+            try:
+                await ctx.author.send(f"❌ I need the **{perm_label}** permission in {ctx.channel.mention} to send quotes.")
+            except discord.HTTPException:
+                pass
+            return
+
         guild_cache = self._get_cache(ctx.guild.id)
         allowed_roles = guild_cache.get("allowed_roles", set())
         if allowed_roles and not any(role.id in allowed_roles for role in getattr(ctx.author, "roles", [])):
@@ -572,13 +607,17 @@ class LinkQuoter(commands.Cog):
 
         if not match:
             if ctx.message.reference:
+                if isinstance(ctx.message.reference.resolved, discord.DeletedReferencedMessage):
+                    await self._send_error(ctx, "Quote Failed", "I couldn't find that message. It may have been deleted.")
+                    return
                 if isinstance(ctx.message.reference.resolved, discord.Message):
                     target_link = ctx.message.reference.resolved.jump_url
                     match = LINK_REGEX.search(target_link)
                 elif ctx.message.reference.message_id:
                     ref = ctx.message.reference
                     guild_id = ref.guild_id or ctx.guild.id
-                    target_link = f"https://discord.com/channels/{guild_id}/{ref.channel_id}/{ref.message_id}"
+                    channel_id = getattr(ref, "channel_id", None) or ctx.channel.id
+                    target_link = f"https://discord.com/channels/{guild_id}/{channel_id}/{ref.message_id}"
                     match = LINK_REGEX.search(target_link)
 
             if match and target_text:
