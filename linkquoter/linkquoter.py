@@ -1,6 +1,6 @@
 # Copyright (c) 2020-2026 PhenoM4n4n
 # Copyright (c) 2023-2026 AAA3A
-# Copyright (c) 2026 SinOfStrife and Contributors
+# Copyright (c) 2026 SinOfStrife
 # Licensed under MIT
 
 from __future__ import annotations
@@ -40,7 +40,7 @@ def _is_nsfw(channel: Union[discord.abc.GuildChannel, discord.Thread]) -> bool:
 
 class QuoteDeleteView(discord.ui.View):
     def __init__(self, invoker_id: Optional[int] = None):
-        super().__init__(timeout=None)
+        super().__init__(timeout=None if invoker_id is None else 3600)
         self.invoker_id = invoker_id
         self.message: Optional[discord.Message] = None
 
@@ -102,7 +102,7 @@ class LinkQuoter(commands.Cog):
     """Quotes Discord message links with rich previews, thread support, and flexible cross-server security."""
 
     __author__ = ["SinOfStrife"]
-    __version__ = "3.1.10"
+    __version__ = "3.1.11"
     __red_end_user_data_statement__ = "This cog does not persistently store personal data about users."
 
     def __init__(self, bot: Red):
@@ -387,8 +387,6 @@ class LinkQuoter(commands.Cog):
             for emb in getattr(snapshot, "embeds", ()) or ():
                 all_embeds.append(emb)
 
-        embed.description = _clip("\n\n".join(description_parts), 4096) if description_parts else "*[Click link below to view contents]*"
-
         image_url = None
         if all_attachments:
             for att in all_attachments:
@@ -413,10 +411,12 @@ class LinkQuoter(commands.Cog):
             embed.add_field(name="Attachments", value=_clip(val_text, 1024), inline=False)
 
         if not image_url and all_stickers:
+            lottie_fmt = getattr(discord.StickerFormatType, "lottie", None)
             for sticker in all_stickers:
                 if sticker.url:
-                    image_url = sticker.url
                     embed.add_field(name="Sticker", value=_clip(f"[{sticker.name}]({sticker.url})", 1024), inline=False)
+                    if lottie_fmt is None or getattr(sticker, "format", None) != lottie_fmt:
+                        image_url = sticker.url
                     break
 
         if not image_url and all_embeds:
@@ -432,6 +432,15 @@ class LinkQuoter(commands.Cog):
             embed.set_image(url=image_url)
 
         embed.add_field(name="Source", value=f"[Jump to Original Message]({message.jump_url})", inline=False)
+
+        overhead = (
+            len(embed.title or "")
+            + len(embed.author.name or "")
+            + len(embed.footer.text or "")
+            + sum(len(f.name) + len(f.value) for f in embed.fields)
+        )
+        max_desc = max(200, min(4096, 5850 - overhead))
+        embed.description = _clip("\n\n".join(description_parts), max_desc) if description_parts else "*[Click link below to view contents]*"
         return embed
 
     @commands.Cog.listener()
@@ -445,6 +454,10 @@ class LinkQuoter(commands.Cog):
 
         cog_disabled = getattr(self.bot, "cog_disabled_in_guild", None)
         if asyncio.iscoroutinefunction(cog_disabled) and await cog_disabled(self, message.guild):
+            return
+
+        eligible = getattr(self.bot, "message_eligible_as_command", None)
+        if asyncio.iscoroutinefunction(eligible) and not await eligible(message):
             return
 
         guild_cache = self._get_cache(message.guild.id)
@@ -513,8 +526,15 @@ class LinkQuoter(commands.Cog):
 
         try:
             view.message = await message.channel.send(embed=embed, view=view, allowed_mentions=discord.AllowedMentions.none())
-        except discord.HTTPException:
-            return
+        except discord.HTTPException as err:
+            if err.code == 50035:
+                embed.set_image(url=None)
+                try:
+                    view.message = await message.channel.send(embed=embed, view=view, allowed_mentions=discord.AllowedMentions.none())
+                except discord.HTTPException:
+                    return
+            else:
+                return
 
         if guild_cache.get("delete_original", False) and dest_perms.manage_messages:
             try:
@@ -584,7 +604,17 @@ class LinkQuoter(commands.Cog):
 
         embed = self._build_quote_embed(target_message, commentary=commentary, commenter=ctx.author)
         view = QuoteDeleteView(invoker_id=ctx.author.id)
-        view.message = await ctx.send(embed=embed, view=view, allowed_mentions=discord.AllowedMentions.none())
+        try:
+            view.message = await ctx.send(embed=embed, view=view, allowed_mentions=discord.AllowedMentions.none())
+        except discord.HTTPException as err:
+            if err.code == 50035:
+                embed.set_image(url=None)
+                try:
+                    view.message = await ctx.send(embed=embed, view=view, allowed_mentions=discord.AllowedMentions.none())
+                    return
+                except discord.HTTPException:
+                    pass
+            await self._send_error(ctx, "Quote Failed", "Discord rejected the quote embed.")
 
     @commands.guild_only()
     @commands.admin_or_permissions(manage_guild=True)
