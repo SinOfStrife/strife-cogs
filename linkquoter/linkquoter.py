@@ -38,6 +38,15 @@ def _is_nsfw(channel: Union[discord.abc.GuildChannel, discord.Thread]) -> bool:
     return bool(getattr(channel, "nsfw", False))
 
 
+async def _ensure_bot_can_send(ctx: commands.Context) -> bool:
+    if not ctx.guild:
+        return False
+    if not LinkQuoter._can_bot_send(ctx.channel, ctx.me):
+        perm = "send_messages_in_threads" if isinstance(ctx.channel, discord.Thread) else "send_messages"
+        raise commands.BotMissingPermissions([perm])
+    return True
+
+
 class QuoteDeleteView(discord.ui.View):
     def __init__(self, invoker_id: Optional[int] = None):
         super().__init__(timeout=None if invoker_id is None else 3600)
@@ -102,7 +111,7 @@ class LinkQuoter(commands.Cog):
     """Quotes Discord message links with rich previews, thread support, and flexible cross-server security."""
 
     __author__ = ["SinOfStrife"]
-    __version__ = "3.1.12"
+    __version__ = "3.1.14"
     __red_end_user_data_statement__ = "This cog does not persistently store personal data about users."
 
     def __init__(self, bot: Red):
@@ -172,10 +181,23 @@ class LinkQuoter(commands.Cog):
     ) -> None:
         return
 
+    async def cog_command_error(self, ctx: commands.Context, error: commands.CommandError) -> None:
+        if isinstance(error, commands.BotMissingPermissions):
+            if not self._can_bot_send(ctx.channel, ctx.me):
+                perm_label = "Send Messages in Threads" if isinstance(ctx.channel, discord.Thread) else "Send Messages"
+                try:
+                    await ctx.author.send(
+                        f"❌ I need the **{perm_label}** permission in {ctx.channel.mention} to reply there."
+                    )
+                except discord.HTTPException:
+                    pass
+                return
+        await self.bot.on_command_error(ctx, error, unhandled_by_cog=True)
+
     @staticmethod
-    def _can_bot_send(
-        channel: Union[discord.abc.GuildChannel, discord.Thread], me: discord.Member
-    ) -> bool:
+    def _can_bot_send(channel: Any, me: Optional[discord.Member]) -> bool:
+        if me is None:
+            return False
         perms = channel.permissions_for(me)
         if isinstance(channel, discord.Thread):
             return bool(getattr(perms, "send_messages_in_threads", perms.send_messages))
@@ -228,7 +250,10 @@ class LinkQuoter(commands.Cog):
         return False
 
     async def _send_error(self, ctx: commands.Context, title: str, description: str) -> None:
-        can_embed = ctx.channel.permissions_for(ctx.me).embed_links
+        me = ctx.me
+        if not self._can_bot_send(ctx.channel, me):
+            return
+        can_embed = bool(me is not None and ctx.channel.permissions_for(me).embed_links)
         if can_embed:
             embed = discord.Embed(title=f"🛑 {title}", description=description, color=discord.Color.red())
             await ctx.send(embed=embed, delete_after=12)
@@ -297,7 +322,10 @@ class LinkQuoter(commands.Cog):
         if _is_nsfw(target_channel) and not _is_nsfw(dest_channel):
             return None, "Messages from NSFW channels cannot be quoted in non-NSFW channels."
 
-        bot_perms = target_channel.permissions_for(target_guild.me)
+        bot_member = target_guild.me
+        if bot_member is None:
+            return None, "I could not verify my permissions in the source server yet."
+        bot_perms = target_channel.permissions_for(bot_member)
         if not (bot_perms.read_messages and bot_perms.read_message_history):
             return None, "I do not have permission to read messages in that channel."
 
@@ -442,16 +470,19 @@ class LinkQuoter(commands.Cog):
             for sticker in all_stickers:
                 if sticker.url:
                     embed.add_field(name="Sticker", value=_clip(f"[{sticker.name}]({sticker.url})", 1024), inline=False)
-                    if lottie_fmt is None or getattr(sticker, "format", None) != lottie_fmt:
+                    if (
+                        (lottie_fmt is None or getattr(sticker, "format", None) != lottie_fmt)
+                        and sticker.url.startswith(("http://", "https://"))
+                    ):
                         image_url = sticker.url
                     break
 
         if not image_url and all_embeds:
             for e in all_embeds:
-                if e.image and e.image.url:
+                if e.image and e.image.url and e.image.url.startswith(("http://", "https://")):
                     image_url = e.image.url
                     break
-                elif e.thumbnail and e.thumbnail.url:
+                elif e.thumbnail and e.thumbnail.url and e.thumbnail.url.startswith(("http://", "https://")):
                     image_url = e.thumbnail.url
                     break
 
@@ -516,8 +547,11 @@ class LinkQuoter(commands.Cog):
         if "no quote" in message.content.lower():
             return
 
-        dest_perms = message.channel.permissions_for(message.guild.me)
-        if not (self._can_bot_send(message.channel, message.guild.me) and dest_perms.embed_links):
+        me = message.guild.me
+        if me is None:
+            return
+        dest_perms = message.channel.permissions_for(me)
+        if not (self._can_bot_send(message.channel, me) and dest_perms.embed_links):
             return
 
         target_match = None
@@ -569,9 +603,10 @@ class LinkQuoter(commands.Cog):
             except (discord.NotFound, discord.Forbidden):
                 pass
 
-    @commands.guild_only()
+    @commands.check(_ensure_bot_can_send)
     @commands.cooldown(3, 10, commands.BucketType.channel)
     @commands.bot_has_permissions(embed_links=True)
+    @commands.guild_only()
     @commands.command(name="linkquote", aliases=["lq", "quote"])
     async def linkquote(self, ctx: commands.Context, *, link_and_commentary: Optional[str] = None) -> None:
         """Quote a Discord message link or replied message.
@@ -655,9 +690,9 @@ class LinkQuoter(commands.Cog):
                     pass
             await self._send_error(ctx, "Quote Failed", "Discord rejected the quote embed.")
 
-    @commands.guild_only()
+    @commands.check(_ensure_bot_can_send)
     @commands.admin_or_permissions(manage_guild=True)
-    @commands.bot_has_permissions(send_messages=True)
+    @commands.guild_only()
     @commands.group(name="linkquoteset", aliases=("lqset",))
     async def linkquoteset(self, ctx: commands.Context) -> None:
         """Manage LinkQuoter settings for this server."""
@@ -759,13 +794,19 @@ class LinkQuoter(commands.Cog):
                 if role.id in rls:
                     rls.remove(role.id)
             ignored.discard(role.id)
-            await ctx.send(f"Auto-quoting will now process links from roles named **{role.name}**.")
+            await ctx.send(
+                f"Auto-quoting will now process links from roles named **{role.name}**.",
+                allowed_mentions=discord.AllowedMentions.none(),
+            )
         else:
             async with self.config.guild(ctx.guild).ignored_roles() as rls:
                 if role.id not in rls:
                     rls.append(role.id)
             ignored.add(role.id)
-            await ctx.send(f"Auto-quoting will now ignore links from roles named **{role.name}**.")
+            await ctx.send(
+                f"Auto-quoting will now ignore links from roles named **{role.name}**.",
+                allowed_mentions=discord.AllowedMentions.none(),
+            )
 
     @linkquoteset.command(name="allowrole")
     async def linkquoteset_allowrole(self, ctx: commands.Context, role: discord.Role) -> None:
@@ -778,7 +819,10 @@ class LinkQuoter(commands.Cog):
                 if role.id in rls:
                     rls.remove(role.id)
             allowed.discard(role.id)
-            await ctx.send(f"Removed **{role.name}** from the allowed roles list.")
+            await ctx.send(
+                f"Removed **{role.name}** from the allowed roles list.",
+                allowed_mentions=discord.AllowedMentions.none(),
+            )
         else:
             async with self.config.guild(ctx.guild).allowed_roles() as rls:
                 if role.id not in rls:
@@ -786,7 +830,8 @@ class LinkQuoter(commands.Cog):
             allowed.add(role.id)
             await ctx.send(
                 f"Added **{role.name}** to the allowed roles list.\n"
-                f"*(Only members with allowed roles can quote links when this list is not empty).*"
+                f"*(Only members with allowed roles can quote links when this list is not empty).*",
+                allowed_mentions=discord.AllowedMentions.none(),
             )
 
     @linkquoteset.command(name="settings", aliases=["showsettings"])
@@ -806,7 +851,7 @@ class LinkQuoter(commands.Cog):
         allowed_role_text = ", ".join(f"<@&{rid}>" for rid in allowed_roles) if allowed_roles else "All Roles (Open)"
         wl_text = ", ".join(f"`{gid}`" for gid in whitelisted) if whitelisted else "None"
 
-        can_embed = ctx.channel.permissions_for(ctx.me).embed_links
+        can_embed = bool(ctx.me is not None and ctx.channel.permissions_for(ctx.me).embed_links)
         if can_embed:
             embed = discord.Embed(title=f"LinkQuoter Settings — {ctx.guild.name}", color=await ctx.embed_color())
             embed.add_field(name="Auto-Quoting", value="Enabled" if enabled else "Disabled", inline=True)
