@@ -11,5 +11,7 @@
     "hidden": false,
     "type": "COG",
     "end_user_data_statement": "This cog does not persistently store any personal or user data.",
-    "install_msg": "Thanks for installing the Fox cog! Use `[p]fox` to fetch a random fox and a fun fact. Note: This cog interacts with external web services (randomfox.ca and some-random-api.com)."
+    "install_msg": "Thanks for installing the Fox cog! Use `[p]fox` to fetch a random fox and a fun fact. Note: This cog interacts with external web services (randomfox.ca and some-random-api.com).",
+    "required_privileged_intents": {},
+    "optional_privileged_intents": {}
 }
