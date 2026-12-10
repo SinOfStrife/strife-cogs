@@ -9,5 +9,7 @@
     "hidden": false,
     "disabled": false,
     "type": "COG",
-    "end_user_data_statement": "This cog does not store data. Looking up a user sends their Discord user ID to the PluralKit API at api.pluralkit.me."
+    "end_user_data_statement": "This cog does not store data. Looking up a user sends their Discord user ID to the PluralKit API at api.pluralkit.me.",
+    "required_privileged_intents": {},
+    "optional_privileged_intents": {}
 }
