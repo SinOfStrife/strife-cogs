@@ -13,5 +13,7 @@
     "min_bot_version": "3.5.0",
     "hidden": false,
     "disabled": false,
-    "type": "COG"
+    "type": "COG",
+    "required_privileged_intents": {},
+    "optional_privileged_intents": {}
 }
