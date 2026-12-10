@@ -57,10 +57,13 @@ class QuoteDeleteView(discord.ui.View):
     def __init__(self, invoker_id: Optional[int] = None):
         super().__init__(timeout=None if invoker_id is None else 3600)
         self.invoker_id = invoker_id
-        self.message: Optional[discord.Message] = None
 
     async def interaction_check(self, interaction: discord.Interaction) -> bool:
         if self.invoker_id is not None and interaction.user.id == self.invoker_id:
+            return True
+
+        meta_user = getattr(getattr(interaction.message, "interaction_metadata", None), "user", None)
+        if meta_user is not None and meta_user.id == interaction.user.id:
             return True
 
         channel = interaction.channel
@@ -82,19 +85,29 @@ class QuoteDeleteView(discord.ui.View):
 
     @discord.ui.button(emoji="🗑️", style=discord.ButtonStyle.secondary, custom_id="strifecogs:linkquoter:delete")
     async def delete_button(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
-        target_msg = self.message or interaction.message
-        await interaction.response.defer()
-        if not target_msg:
+        target_msg = interaction.message
+        if target_msg is None:
+            await interaction.response.send_message(
+                "❌ Could not identify the quote message to delete.",
+                ephemeral=True,
+            )
             return
+
+        await interaction.response.defer()
         try:
             await target_msg.delete()
-            self.message = None
             if self.invoker_id is not None:
                 self.stop()
         except discord.NotFound:
-            self.message = None
             if self.invoker_id is not None:
                 self.stop()
+            try:
+                await interaction.followup.send(
+                    "⚠️ This quote was already deleted.",
+                    ephemeral=True,
+                )
+            except discord.HTTPException:
+                pass
         except discord.Forbidden:
             try:
                 await interaction.followup.send(
@@ -117,7 +130,7 @@ class LinkQuoter(commands.Cog):
     """Quotes Discord message links with rich previews, thread support, and flexible cross-server security."""
 
     __author__ = ["SinOfStrife"]
-    __version__ = "3.1.18"
+    __version__ = "3.1.20"
     __red_end_user_data_statement__ = "This cog does not persistently store personal data about users."
 
     def __init__(self, bot: Red):
@@ -143,8 +156,9 @@ class LinkQuoter(commands.Cog):
         if app_grp is not None and app_grp.default_permissions is None:
             app_grp.default_permissions = discord.Permissions(manage_guild=True)
 
-    def _get_cache(self, guild_id: int) -> Dict[str, Any]:
-        return self._cache.setdefault(guild_id, {
+    @staticmethod
+    def _default_guild_cache() -> Dict[str, Any]:
+        return {
             "enabled": False,
             "delete_original": False,
             "cross_guild_mode": "off",
@@ -152,7 +166,13 @@ class LinkQuoter(commands.Cog):
             "ignored_channels": set(),
             "ignored_roles": set(),
             "allowed_roles": set(),
-        })
+        }
+
+    def _get_cache(self, guild_id: int) -> Dict[str, Any]:
+        return self._cache.setdefault(guild_id, self._default_guild_cache())
+
+    def _read_cache(self, guild_id: int) -> Dict[str, Any]:
+        return self._cache.get(guild_id) or self._default_guild_cache()
 
     async def cog_load(self) -> None:
         await self._build_cache()
@@ -198,7 +218,10 @@ class LinkQuoter(commands.Cog):
                 msg = f"❌ I need the **{perm_label}** permission in {ctx.channel.mention} to reply there."
                 try:
                     if ctx.interaction is not None:
-                        await ctx.send(msg, ephemeral=True)
+                        if not ctx.interaction.response.is_done():
+                            await ctx.send(msg, ephemeral=True)
+                        else:
+                            await ctx.interaction.followup.send(msg, ephemeral=True)
                     else:
                         await ctx.author.send(msg)
                 except discord.HTTPException:
@@ -208,7 +231,7 @@ class LinkQuoter(commands.Cog):
 
     @staticmethod
     def _can_bot_send(channel: Any, me: Optional[discord.Member]) -> bool:
-        if me is None:
+        if me is None or not hasattr(channel, "permissions_for"):
             return False
         perms = channel.permissions_for(me)
         if isinstance(channel, discord.Thread):
@@ -241,7 +264,7 @@ class LinkQuoter(commands.Cog):
         )
 
     def _is_source_channel_ignored(self, guild: discord.Guild, target_channel: Any) -> bool:
-        source_cache = self._get_cache(guild.id)
+        source_cache = self._read_cache(guild.id)
         ignored_channels = source_cache.get("ignored_channels", set())
         if not ignored_channels:
             return False
@@ -261,11 +284,27 @@ class LinkQuoter(commands.Cog):
             return True
         return False
 
+    @staticmethod
+    async def _send_admin(
+        ctx: commands.Context,
+        content: Optional[str] = None,
+        *,
+        embed: Optional[discord.Embed] = None,
+    ) -> Optional[discord.Message]:
+        kwargs: Dict[str, Any] = {"allowed_mentions": discord.AllowedMentions.none()}
+        if embed is not None:
+            kwargs["embed"] = embed
+        if ctx.interaction is not None:
+            kwargs["ephemeral"] = True
+        if content is not None:
+            return await ctx.send(content, **kwargs)
+        return await ctx.send(**kwargs)
+
     async def _send_error(self, ctx: commands.Context, title: str, description: str) -> None:
         me = ctx.me
         if ctx.interaction is None and not self._can_bot_send(ctx.channel, me):
             return
-        can_embed = bool(me is not None and ctx.channel.permissions_for(me).embed_links)
+        can_embed = bool(me is not None and hasattr(ctx.channel, "permissions_for") and ctx.channel.permissions_for(me).embed_links)
         is_slash = ctx.interaction is not None
         is_pre_defer_slash = is_slash and not ctx.interaction.response.is_done()
 
@@ -289,7 +328,7 @@ class LinkQuoter(commands.Cog):
 
     async def _fetch_and_validate(
         self,
-        requester: discord.Member,
+        requester: Union[discord.Member, discord.User],
         dest_channel: Union[discord.abc.GuildChannel, discord.Thread],
         guild_id_str: str,
         channel_id: int,
@@ -305,10 +344,14 @@ class LinkQuoter(commands.Cog):
         if not target_guild:
             return None, "That message link belongs to a server I am not in."
 
-        is_cross_guild = target_guild.id != dest_channel.guild.id
+        dest_guild = getattr(dest_channel, "guild", None)
+        if dest_guild is None:
+            return None, "I could not verify the destination server."
+
+        is_cross_guild = target_guild.id != dest_guild.id
         if is_cross_guild:
-            dest_cache = self._get_cache(dest_channel.guild.id)
-            source_cache = self._get_cache(target_guild.id)
+            dest_cache = self._read_cache(dest_guild.id)
+            source_cache = self._read_cache(target_guild.id)
 
             dest_mode = dest_cache.get("cross_guild_mode", "off")
             source_mode = source_cache.get("cross_guild_mode", "off")
@@ -321,7 +364,7 @@ class LinkQuoter(commands.Cog):
                     return None, "This server has not whitelisted the source server."
 
             if source_mode == "whitelist":
-                if dest_channel.guild.id not in source_cache.get("cross_guild_whitelist", set()):
+                if dest_guild.id not in source_cache.get("cross_guild_whitelist", set()):
                     return None, "The source server requires explicit whitelist approval to quote its messages."
 
         target_channel = target_guild.get_channel_or_thread(channel_id)
@@ -365,11 +408,25 @@ class LinkQuoter(commands.Cog):
             if not (source_perms.read_messages and source_perms.read_message_history):
                 return None, "You do not have permission to view the channel that message was sent in."
         else:
-            author_perms = target_channel.permissions_for(requester)
+            same_member = requester if isinstance(requester, discord.Member) else target_guild.get_member(requester.id)
+            if same_member is None and asyncio.iscoroutinefunction(getattr(target_guild, "fetch_member", None)):
+                try:
+                    same_member = await target_guild.fetch_member(requester.id)
+                except (discord.NotFound, discord.Forbidden, discord.HTTPException):
+                    same_member = None
+            if same_member is None:
+                return None, "You do not have permission to view the channel that message was sent in."
+            author_perms = target_channel.permissions_for(same_member)
             if not (author_perms.read_messages and author_perms.read_message_history):
                 return None, "You do not have permission to view the channel that message was sent in."
 
         message = discord.utils.get(self.bot.cached_messages, id=message_id)
+        if message is not None:
+            msg_ch_id = getattr(getattr(message, "channel", None), "id", None)
+            msg_guild_id = getattr(getattr(message, "guild", None), "id", None)
+            if msg_ch_id != target_channel.id or (msg_guild_id is not None and msg_guild_id != target_guild.id):
+                return None, "I couldn't find that message in the linked channel."
+
         if not message:
             try:
                 message = await target_channel.fetch_message(message_id)
@@ -386,29 +443,38 @@ class LinkQuoter(commands.Cog):
         self,
         message: discord.Message,
         commentary: Optional[str] = None,
-        commenter: Optional[discord.Member | discord.User] = None,
+        commenter: Optional[Union[discord.Member, discord.User]] = None,
         color: Optional[discord.Color] = None,
     ) -> discord.Embed:
-        embed_color = color or (message.author.color if getattr(message.author.color, "value", 0) != 0 else discord.Color.blurple())
-        embed = discord.Embed(color=embed_color, timestamp=message.created_at)
+        author = getattr(message, "author", None)
+        raw_color = getattr(author, "color", None)
+        embed_color = color or (raw_color if getattr(raw_color, "value", 0) != 0 else discord.Color.blurple())
+        embed = discord.Embed(color=embed_color, timestamp=getattr(message, "created_at", None))
 
-        channel = message.channel
+        channel = getattr(message, "channel", None)
+        channel_name = getattr(channel, "name", None) or "unknown"
         if isinstance(channel, discord.Thread):
-            parent_name = channel.parent.name if channel.parent else "Unknown"
-            footer_text = f"#{parent_name} ➔ 🧵 {channel.name}"
+            parent_name = getattr(getattr(channel, "parent", None), "name", None) or "Unknown"
+            footer_text = f"#{parent_name} ➔ 🧵 {channel_name}"
         else:
-            footer_text = f"#{channel.name}"
+            footer_text = f"#{channel_name}"
 
-        if message.guild:
-            embed.set_footer(text=f"{footer_text} • {message.guild.name}", icon_url=message.guild.icon.url if message.guild.icon else None)
+        guild = getattr(message, "guild", None)
+        if guild:
+            guild_icon = getattr(getattr(guild, "icon", None), "url", None)
+            embed.set_footer(text=_clip(f"{footer_text} • {guild.name}", 2048), icon_url=guild_icon)
         else:
-            embed.set_footer(text=footer_text)
+            embed.set_footer(text=_clip(footer_text, 2048))
 
-        embed.set_author(name=f"{message.author.display_name} said...", icon_url=message.author.display_avatar.url, url=message.jump_url)
+        author_name = getattr(author, "display_name", None) or getattr(author, "name", None) or "Unknown User"
+        author_avatar = getattr(getattr(author, "display_avatar", None), "url", None)
+        jump_url = getattr(message, "jump_url", None)
+        embed.set_author(name=_clip(f"{author_name} said...", 256), icon_url=author_avatar, url=jump_url)
 
         description_parts = []
         if commentary:
-            name_tag = f"**{commenter.display_name}:** " if commenter else ""
+            c_name = getattr(commenter, "display_name", None) or getattr(commenter, "name", None)
+            name_tag = f"**{c_name}:** " if c_name else ""
             description_parts.append(f"💬 {name_tag}*\"{_clip(commentary, 400)}\"*")
 
         if hasattr(message, "poll") and message.poll:
@@ -512,7 +578,8 @@ class LinkQuoter(commands.Cog):
         if image_url:
             embed.set_image(url=image_url)
 
-        embed.add_field(name="Source", value=f"[Jump to Original Message]({message.jump_url})", inline=False)
+        if jump_url:
+            embed.add_field(name="Source", value=f"[Jump to Original Message]({jump_url})", inline=False)
 
         overhead = (
             len(embed.title or "")
@@ -520,9 +587,62 @@ class LinkQuoter(commands.Cog):
             + len(embed.footer.text or "")
             + sum(len(f.name) + len(f.value) for f in embed.fields)
         )
-        max_desc = max(200, min(4096, 5850 - overhead))
-        embed.description = _clip("\n\n".join(description_parts), max_desc) if description_parts else "*[Click link below to view contents]*"
+        max_desc = max(0, min(4096, 5850 - overhead))
+        if max_desc > 0:
+            embed.description = _clip("\n\n".join(description_parts), max_desc) if description_parts else "*[Click link below to view contents]*"
         return embed
+
+    async def _send_quote_with_fallback(
+        self,
+        send_target: Any,
+        message: discord.Message,
+        *,
+        commentary: Optional[str] = None,
+        commenter: Optional[Union[discord.Member, discord.User]] = None,
+        view: Optional[discord.ui.View] = None,
+    ) -> discord.Message:
+        embed = self._build_quote_embed(message, commentary=commentary, commenter=commenter)
+        kwargs: Dict[str, Any] = {"allowed_mentions": discord.AllowedMentions.none()}
+        if view is not None:
+            kwargs["view"] = view
+
+        try:
+            return await send_target.send(embed=embed, **kwargs)
+        except discord.HTTPException as err:
+            if err.status != 400 and err.code != 50035:
+                raise
+
+        embed.set_image(url=None)
+        if embed.author.name:
+            embed.set_author(name=embed.author.name, url=embed.author.url)
+        if embed.footer.text:
+            embed.set_footer(text=embed.footer.text)
+        try:
+            return await send_target.send(embed=embed, **kwargs)
+        except discord.HTTPException as err:
+            if err.status != 400 and err.code != 50035:
+                raise
+
+        author = getattr(message, "author", None)
+        author_name = getattr(author, "display_name", None) or getattr(author, "name", None) or "Unknown User"
+        minimal = discord.Embed(
+            color=discord.Color.blurple(),
+            timestamp=getattr(message, "created_at", None),
+        )
+        jump_url = getattr(message, "jump_url", None)
+        minimal.set_author(name=_clip(f"{author_name} said...", 256), url=jump_url)
+        parts: List[str] = []
+        if commentary:
+            c_name = getattr(commenter, "display_name", None) or getattr(commenter, "name", None)
+            prefix = f"**{c_name}:** " if c_name else ""
+            parts.append(f"💬 {prefix}*\"{_clip(commentary, 300)}\"*")
+        body = getattr(message, "content", "") or getattr(message, "system_content", "")
+        if body:
+            parts.append(f">>> {_clip(body, 1500)}")
+        minimal.description = "\n\n".join(parts) if parts else "*[Click link below to view contents]*"
+        if jump_url:
+            minimal.add_field(name="Source", value=f"[Jump to Original Message]({jump_url})", inline=False)
+        return await send_target.send(embed=minimal, **kwargs)
 
     @commands.Cog.listener()
     async def on_guild_remove(self, guild: discord.Guild) -> None:
@@ -541,7 +661,7 @@ class LinkQuoter(commands.Cog):
         if asyncio.iscoroutinefunction(eligible) and not await eligible(message):
             return
 
-        guild_cache = self._get_cache(message.guild.id)
+        guild_cache = self._read_cache(message.guild.id)
         if not guild_cache.get("enabled", False):
             return
 
@@ -571,7 +691,7 @@ class LinkQuoter(commands.Cog):
             return
 
         me = message.guild.me
-        if me is None:
+        if me is None or not hasattr(message.channel, "permissions_for"):
             return
         dest_perms = message.channel.permissions_for(me)
         if not (self._can_bot_send(message.channel, me) and dest_perms.embed_links):
@@ -605,20 +725,18 @@ class LinkQuoter(commands.Cog):
         raw_commentary = (message.content[:target_match.start()] + message.content[target_match.end():]).strip()
         commentary = raw_commentary if raw_commentary else None
 
-        embed = self._build_quote_embed(target_message, commentary=commentary, commenter=message.author)
         view = QuoteDeleteView(invoker_id=message.author.id)
-
         try:
-            view.message = await message.channel.send(embed=embed, view=view, allowed_mentions=discord.AllowedMentions.none())
-        except discord.HTTPException as err:
-            if err.code == 50035:
-                embed.set_image(url=None)
-                try:
-                    view.message = await message.channel.send(embed=embed, view=view, allowed_mentions=discord.AllowedMentions.none())
-                except discord.HTTPException:
-                    return
-            else:
-                return
+            await self._send_quote_with_fallback(
+                message.channel,
+                target_message,
+                commentary=commentary,
+                commenter=message.author,
+                view=view,
+            )
+        except discord.HTTPException:
+            view.stop()
+            return
 
         if guild_cache.get("delete_original", False) and dest_perms.manage_messages:
             try:
@@ -657,7 +775,7 @@ class LinkQuoter(commands.Cog):
                 pass
             return
 
-        guild_cache = self._get_cache(ctx.guild.id)
+        guild_cache = self._read_cache(ctx.guild.id)
         allowed_roles = guild_cache.get("allowed_roles", set())
         if allowed_roles and not any(role.id in allowed_roles for role in getattr(ctx.author, "roles", [])):
             if not await ctx.bot.is_owner(ctx.author):
@@ -669,18 +787,17 @@ class LinkQuoter(commands.Cog):
         commentary = None
 
         if not match:
-            if ctx.message.reference:
+            if ctx.interaction is None and ctx.message.reference:
                 if isinstance(ctx.message.reference.resolved, discord.DeletedReferencedMessage):
                     await self._send_error(ctx, "Quote Failed", "I couldn't find that message. It may have been deleted.")
                     return
                 if isinstance(ctx.message.reference.resolved, discord.Message):
                     target_link = ctx.message.reference.resolved.jump_url
                     match = LINK_REGEX.search(target_link)
-                elif ctx.message.reference.message_id:
+                elif ctx.message.reference.message_id and getattr(ctx.message.reference, "channel_id", None):
                     ref = ctx.message.reference
                     guild_id = ref.guild_id or ctx.guild.id
-                    channel_id = getattr(ref, "channel_id", None) or ctx.channel.id
-                    target_link = f"https://discord.com/channels/{guild_id}/{channel_id}/{ref.message_id}"
+                    target_link = f"https://discord.com/channels/{guild_id}/{ref.channel_id}/{ref.message_id}"
                     match = LINK_REGEX.search(target_link)
 
             if match and target_text:
@@ -690,11 +807,19 @@ class LinkQuoter(commands.Cog):
             commentary = raw_commentary if raw_commentary else None
 
         if not match:
-            await self._send_error(ctx, "Missing Link", "Please provide a valid message link or reply to a message.")
+            missing_msg = (
+                "Please provide a valid Discord message link (slash commands cannot use message replies)."
+                if ctx.interaction is not None
+                else "Please provide a valid message link or reply to a message."
+            )
+            await self._send_error(ctx, "Missing Link", missing_msg)
             return
 
         if ctx.interaction is not None:
-            await ctx.defer()
+            try:
+                await ctx.defer()
+            except discord.NotFound:
+                return
 
         guild_id_str = match.group("guild_id")
         channel_id = int(match.group("channel_id"))
@@ -707,18 +832,17 @@ class LinkQuoter(commands.Cog):
             await self._send_error(ctx, "Quote Failed", error_msg or "Could not retrieve that message.")
             return
 
-        embed = self._build_quote_embed(target_message, commentary=commentary, commenter=ctx.author)
         view = QuoteDeleteView(invoker_id=ctx.author.id)
         try:
-            view.message = await ctx.send(embed=embed, view=view, allowed_mentions=discord.AllowedMentions.none())
-        except discord.HTTPException as err:
-            if err.code == 50035:
-                embed.set_image(url=None)
-                try:
-                    view.message = await ctx.send(embed=embed, view=view, allowed_mentions=discord.AllowedMentions.none())
-                    return
-                except discord.HTTPException:
-                    pass
+            await self._send_quote_with_fallback(
+                ctx,
+                target_message,
+                commentary=commentary,
+                commenter=ctx.author,
+                view=view,
+            )
+        except discord.HTTPException:
+            view.stop()
             await self._send_error(ctx, "Quote Failed", "Discord rejected the quote embed.")
 
     @commands.check(_ensure_bot_can_send_prefix)
@@ -728,6 +852,13 @@ class LinkQuoter(commands.Cog):
     @app_commands.default_permissions(manage_guild=True)
     async def linkquoteset(self, ctx: commands.Context) -> None:
         """Manage LinkQuoter settings for this server."""
+        if ctx.interaction is not None:
+            await self._send_admin(
+                ctx,
+                "Use one of the subcommands: `/linkquoteset toggle`, `delete`, `mode`, "
+                "`whitelist`, `ignorechannel`, `ignorerole`, `allowrole`, or `settings`.",
+            )
+            return
         await ctx.send_help()
 
     @linkquoteset.command(name="toggle")
@@ -738,7 +869,7 @@ class LinkQuoter(commands.Cog):
         new_state = not current
         await self.config.guild(ctx.guild).enabled.set(new_state)
         guild_cache["enabled"] = new_state
-        await ctx.send(f"Automatic link quoting is now **{'enabled' if new_state else 'disabled'}**.", ephemeral=True)
+        await self._send_admin(ctx, f"Automatic link quoting is now **{'enabled' if new_state else 'disabled'}**.")
 
     @linkquoteset.command(name="delete")
     async def linkquoteset_delete(self, ctx: commands.Context) -> None:
@@ -748,9 +879,9 @@ class LinkQuoter(commands.Cog):
         new_state = not current
         await self.config.guild(ctx.guild).delete_original.set(new_state)
         guild_cache["delete_original"] = new_state
-        await ctx.send(
+        await self._send_admin(
+            ctx,
             f"Deleting the original message after quoting is now **{'enabled' if new_state else 'disabled'}**.",
-            ephemeral=True,
         )
 
     @linkquoteset.command(name="mode")
@@ -762,14 +893,14 @@ class LinkQuoter(commands.Cog):
         guild_cache["cross_guild_mode"] = mode
 
         if mode == "public":
-            await ctx.send(
+            await self._send_admin(
+                ctx,
                 "⚠️ **Cross-server mode set to PUBLIC.**\n"
                 "Any other public server can now quote messages from this guild (for members who have permission to view those source channels). "
                 "Use `[p]linkquoteset ignorechannel` to block specific channels or categories from cross-server quoting.",
-                ephemeral=True,
             )
         else:
-            await ctx.send(f"Cross-server quoting mode has been set to **{mode}**.", ephemeral=True)
+            await self._send_admin(ctx, f"Cross-server quoting mode has been set to **{mode}**.")
 
     @linkquoteset.command(name="whitelist")
     @app_commands.describe(server_id="Numeric server ID to toggle (both servers must allow each other).")
@@ -777,12 +908,12 @@ class LinkQuoter(commands.Cog):
         """Add or remove a server ID for cross-server quoting."""
         raw_id = server_id.strip()
         if not raw_id.isdigit():
-            await ctx.send("❌ Please provide a valid numeric server ID.", ephemeral=True)
+            await self._send_admin(ctx, "❌ Please provide a valid numeric server ID.")
             return
 
         target_id = int(raw_id)
         if target_id == ctx.guild.id:
-            await ctx.send("❌ This server is already permitted to quote its own messages by default.", ephemeral=True)
+            await self._send_admin(ctx, "❌ This server is already permitted to quote its own messages by default.")
             return
 
         guild_cache = self._get_cache(ctx.guild.id)
@@ -793,13 +924,13 @@ class LinkQuoter(commands.Cog):
                 if target_id in w:
                     w.remove(target_id)
             allowed.discard(target_id)
-            await ctx.send(f"Removed server ID `{target_id}` from whitelist.", ephemeral=True)
+            await self._send_admin(ctx, f"Removed server ID `{target_id}` from whitelist.")
         else:
             async with self.config.guild(ctx.guild).cross_guild_whitelist() as w:
                 if target_id not in w:
                     w.append(target_id)
             allowed.add(target_id)
-            await ctx.send(f"Added server ID `{target_id}` to whitelist.", ephemeral=True)
+            await self._send_admin(ctx, f"Added server ID `{target_id}` to whitelist.")
 
     @linkquoteset.command(name="ignorechannel")
     @app_commands.describe(channel="Channel, thread, or category to toggle (blocks threads beneath it too).")
@@ -824,19 +955,19 @@ class LinkQuoter(commands.Cog):
                 if channel.id in chs:
                     chs.remove(channel.id)
             ignored.discard(channel.id)
-            await ctx.send(
+            await self._send_admin(
+                ctx,
                 f"Removed {channel.mention} from ignored channels (destination auto-quoting and cross-server source quoting allowed).",
-                ephemeral=True,
             )
         else:
             async with self.config.guild(ctx.guild).ignored_channels() as chs:
                 if channel.id not in chs:
                     chs.append(channel.id)
             ignored.add(channel.id)
-            await ctx.send(
+            await self._send_admin(
+                ctx,
                 f"Ignored {channel.mention} (and threads beneath it): links posted here won't auto-quote, "
                 "and other servers cannot cross-server quote messages from here.",
-                ephemeral=True,
             )
 
     @linkquoteset.command(name="ignorerole")
@@ -851,20 +982,18 @@ class LinkQuoter(commands.Cog):
                 if role.id in rls:
                     rls.remove(role.id)
             ignored.discard(role.id)
-            await ctx.send(
+            await self._send_admin(
+                ctx,
                 f"Auto-quoting will now process links from roles named **{role.name}**.",
-                ephemeral=True,
-                allowed_mentions=discord.AllowedMentions.none(),
             )
         else:
             async with self.config.guild(ctx.guild).ignored_roles() as rls:
                 if role.id not in rls:
                     rls.append(role.id)
             ignored.add(role.id)
-            await ctx.send(
+            await self._send_admin(
+                ctx,
                 f"Auto-quoting will now ignore links from roles named **{role.name}**.",
-                ephemeral=True,
-                allowed_mentions=discord.AllowedMentions.none(),
             )
 
     @linkquoteset.command(name="allowrole")
@@ -879,27 +1008,22 @@ class LinkQuoter(commands.Cog):
                 if role.id in rls:
                     rls.remove(role.id)
             allowed.discard(role.id)
-            await ctx.send(
-                f"Removed **{role.name}** from the allowed roles list.",
-                ephemeral=True,
-                allowed_mentions=discord.AllowedMentions.none(),
-            )
+            await self._send_admin(ctx, f"Removed **{role.name}** from the allowed roles list.")
         else:
             async with self.config.guild(ctx.guild).allowed_roles() as rls:
                 if role.id not in rls:
                     rls.append(role.id)
             allowed.add(role.id)
-            await ctx.send(
+            await self._send_admin(
+                ctx,
                 f"Added **{role.name}** to the allowed roles list.\n"
                 f"*(Only members with allowed roles can quote links when this list is not empty).*",
-                ephemeral=True,
-                allowed_mentions=discord.AllowedMentions.none(),
             )
 
     @linkquoteset.command(name="settings", aliases=["showsettings"])
     async def linkquoteset_settings(self, ctx: commands.Context) -> None:
         """Display active LinkQuoter settings for this server."""
-        data = self._get_cache(ctx.guild.id)
+        data = self._read_cache(ctx.guild.id)
         enabled = data.get("enabled", False)
         delete_orig = data.get("delete_original", False)
         mode = data.get("cross_guild_mode", "off")
@@ -913,7 +1037,7 @@ class LinkQuoter(commands.Cog):
         allowed_role_text = ", ".join(f"<@&{rid}>" for rid in allowed_roles) if allowed_roles else "All Roles (Open)"
         wl_text = ", ".join(f"`{gid}`" for gid in whitelisted) if whitelisted else "None"
 
-        can_embed = bool(ctx.me is not None and ctx.channel.permissions_for(ctx.me).embed_links)
+        can_embed = bool(ctx.me is not None and hasattr(ctx.channel, "permissions_for") and ctx.channel.permissions_for(ctx.me).embed_links)
         if can_embed:
             embed = discord.Embed(title=f"LinkQuoter Settings — {ctx.guild.name}", color=await ctx.embed_color())
             embed.add_field(name="Auto-Quoting", value="Enabled" if enabled else "Disabled", inline=True)
@@ -923,7 +1047,7 @@ class LinkQuoter(commands.Cog):
             embed.add_field(name="Allowed Roles", value=_clip(allowed_role_text, 1024), inline=False)
             embed.add_field(name="Ignored Channels", value=_clip(ch_text, 1024), inline=False)
             embed.add_field(name="Ignored Roles", value=_clip(ignored_role_text, 1024), inline=False)
-            await ctx.send(embed=embed, ephemeral=True)
+            await self._send_admin(ctx, embed=embed)
         else:
             msg = (
                 f"**LinkQuoter Settings — {ctx.guild.name}**\n"
@@ -935,4 +1059,4 @@ class LinkQuoter(commands.Cog):
                 f"• Ignored Channels: {_clip(ch_text, 250)}\n"
                 f"• Ignored Roles: {_clip(ignored_role_text, 250)}"
             )
-            await ctx.send(_clip(msg, 1900), ephemeral=True, allowed_mentions=discord.AllowedMentions.none())
+            await self._send_admin(ctx, _clip(msg, 1900))
