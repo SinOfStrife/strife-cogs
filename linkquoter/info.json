@@ -13,8 +13,8 @@
     "disabled": false,
     "type": "COG",
     "end_user_data_statement": "This cog does not persistently store personal data about users.",
-    "required_privileged_intents": {
-        "message_content": "Required for automatic Discord message-link detection and quoting."
-    },
-    "optional_privileged_intents": {}
+    "required_privileged_intents": {},
+    "optional_privileged_intents": {
+        "message_content": "Recommended for automatic message-link detection and quoting. Without it, automatic quoting won't receive message text; manual [p]linkquote commands can still be used."
+    }
 }
